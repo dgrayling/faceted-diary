@@ -1,0 +1,23 @@
+[Unit]
+Description=Faceted Diary
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=diary
+Group=diary
+UMask=0077
+ExecStart=/usr/local/bin/diary serve --host 127.0.0.1 --port 7778 --db /var/lib/diary/diary.db
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/diary
+
+[Install]
+WantedBy=multi-user.target

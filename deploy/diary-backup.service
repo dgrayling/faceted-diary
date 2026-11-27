@@ -1,0 +1,14 @@
+[Unit]
+Description=Faceted Diary daily backup
+
+[Service]
+Type=oneshot
+User=diary
+Group=diary
+UMask=0077
+ExecStart=/usr/local/bin/diary backup --db /var/lib/diary/diary.db --dir /var/lib/diary/backups --keep 30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/diary
