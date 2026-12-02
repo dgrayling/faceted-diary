@@ -39,3 +39,7 @@ To avoid a certificate warning, the phone has to trust the mkcert root (`$(mkcer
 
 ## First-time setup (already done)
 `setup-pi.sh`, then `deploy.sh`, then `set-password.sh`, then (optionally) `setup-tailscale.sh`.
+
+## License
+
+Copyright © 2026 Daniel Grayling. All rights reserved. This is proprietary software: see [LICENSE](LICENSE). It is provided as is, without warranty, and the author accepts no liability for its use.
