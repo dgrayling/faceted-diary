@@ -1,6 +1,8 @@
-# Faceted Diary
+# The Diary
 
 A personal diary organised by topic. Each topic is a column, and each entry is dated automatically, so you can look back and see how something in your life has progressed. There is also a Notes column for general insights.
+
+The **To-do** page (switch to it from the top bar) sorts tasks into the urgent/important matrix: Do first, Schedule, Delegate and Eliminate. Each task can have an optional deadline. When you tick a task off it moves to **Done**. When you decide not to do it, it moves to **Didn't do**, where you can add an optional reason. Either kind can be reopened.
 
 - **Frontend:** Leptos (CSR, WASM), built with `trunk`
 - **Backend:** Axum and SQLite (rusqlite). The frontend is embedded into the one binary.

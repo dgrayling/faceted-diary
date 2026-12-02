@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Faceted Diary backup
+Description=Daily backup of The Diary
 
 [Timer]
 OnCalendar=*-*-* 03:30:00

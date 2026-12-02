@@ -1,7 +1,7 @@
 //! Thin typed wrappers around the diary JSON API.
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::{de::DeserializeOwned, Serialize};
-use shared::{Body, Column, NewColumn, Note, Post, UpdateColumn};
+use shared::{Body, Column, NewColumn, NewTodo, Note, Post, Todo, UpdateColumn, UpdateTodo};
 
 pub type ApiResult<T> = Result<T, String>;
 
@@ -70,6 +70,19 @@ pub async fn update_note(id: i64, body: String) -> ApiResult<Note> {
 }
 pub async fn delete_note(id: i64) -> ApiResult<()> {
     delete(&format!("/api/notes/{id}")).await
+}
+
+pub async fn list_todos() -> ApiResult<Vec<Todo>> {
+    json(Request::get("/api/todos")).await
+}
+pub async fn create_todo(t: NewTodo) -> ApiResult<Todo> {
+    json_body(Request::post("/api/todos"), &t).await
+}
+pub async fn update_todo(id: i64, u: UpdateTodo) -> ApiResult<Todo> {
+    json_body(Request::patch(&format!("/api/todos/{id}")), &u).await
+}
+pub async fn delete_todo(id: i64) -> ApiResult<()> {
+    delete(&format!("/api/todos/{id}")).await
 }
 
 pub async fn session() -> ApiResult<()> {

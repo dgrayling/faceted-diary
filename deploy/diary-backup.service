@@ -1,5 +1,5 @@
 [Unit]
-Description=Faceted Diary daily backup
+Description=The Diary daily backup
 
 [Service]
 Type=oneshot

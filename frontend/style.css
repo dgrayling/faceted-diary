@@ -9,6 +9,10 @@
   --accent-ink: #ffffff;
   --notes: #b5832f;
   --danger: #b0413e;
+  --q-do: #b0413e;
+  --q-schedule: #3d6b5a;
+  --q-delegate: #b5832f;
+  --q-drop: #8a8377;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(40, 30, 10, 0.06), 0 2px 8px rgba(40, 30, 10, 0.04);
   font-family: ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
@@ -29,6 +33,10 @@
     --accent-ink: #10201a;
     --notes: #d9a74e;
     --danger: #e0716d;
+    --q-do: #e0716d;
+    --q-schedule: #6fae95;
+    --q-delegate: #d9a74e;
+    --q-drop: #8f897e;
     --shadow: none;
   }
 }
@@ -73,8 +81,13 @@ input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
+.topbar-left, .topbar-right { display: flex; align-items: center; gap: 16px; }
 .topbar h1 { margin: 0; font-size: 19px; letter-spacing: 0.01em; cursor: pointer; }
 .topbar h1::before { content: "◈ "; color: var(--accent); }
+.switch { display: flex; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
+.switch button { border: none; background: transparent; color: var(--muted); padding: 4px 12px; border-radius: 6px; display: flex; align-items: center; gap: 6px; }
+.switch button.active { background: var(--panel); color: var(--ink); font-weight: 600; box-shadow: var(--shadow); }
+.switch .count { background: var(--accent); color: var(--accent-ink); border-radius: 999px; font-size: 11.5px; padding: 0 6px; font-weight: 600; }
 .toggle { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px; cursor: pointer; }
 .toggle input { width: auto; }
 
@@ -202,6 +215,71 @@ input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent
   color: var(--muted); font-size: 12.5px; font-style: italic;
 }
 
+/* ---- to-do ---- */
+.todo-page { flex: 1; display: flex; flex-direction: column; gap: 16px; padding: 20px 24px; }
+
+.add-todo {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 10px;
+}
+.add-todo .add-title { flex: 1 1 320px; width: auto; }
+.chip { border-radius: 999px; color: var(--muted); }
+.chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.date-field { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.date-field input { width: auto; padding: 5px 8px; }
+.dest { color: var(--muted); font-size: 13px; min-width: 90px; }
+
+.todo-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; align-items: start; }
+.matrix {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr;
+  grid-template-rows: auto auto auto;
+  gap: 12px;
+}
+.axis { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; text-align: center; }
+.axis.side { writing-mode: vertical-rl; transform: rotate(180deg); align-self: center; }
+.closed-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+.quadrant, .closed-col { min-width: 0; flex: none; scroll-snap-align: none; }
+.quadrant { min-height: 220px; max-height: calc(50vh - 70px); }
+.closed-col { max-height: calc(100vh - 170px); margin-top: 26px; }
+.q-do { border-top: 4px solid var(--q-do); }
+.q-schedule { border-top: 4px solid var(--q-schedule); }
+.q-delegate { border-top: 4px solid var(--q-delegate); }
+.q-drop { border-top: 4px solid var(--q-drop); }
+.closed-done { border-top: 4px solid var(--accent); }
+.closed-skipped { border-top: 4px solid var(--muted); }
+.tally { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+.todo { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.todo-row { display: flex; align-items: flex-start; gap: 10px; }
+.check {
+  flex: none; width: 20px; height: 20px; padding: 0; margin-top: 1px;
+  border: 2px solid var(--muted); border-radius: 50%; background: transparent;
+}
+.check:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.check-mark { flex: none; width: 20px; text-align: center; color: var(--muted); font-weight: 700; }
+.todo.done .check-mark { color: var(--accent); }
+.todo-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.todo-title { line-height: 1.4; overflow-wrap: anywhere; }
+.todo.done .todo-title { text-decoration: line-through; color: var(--muted); }
+.todo-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+.todo-meta .from::before { content: "· "; }
+.due { font-weight: 600; }
+.due.soon { color: var(--notes); }
+.due.overdue { color: var(--danger); }
+.reason { margin: 2px 0 0; font-style: italic; color: var(--muted); font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.todo-actions { display: flex; align-items: center; opacity: 0; transition: opacity 0.15s; }
+.todo:hover .todo-actions, .todo:focus-within .todo-actions { opacity: 1; }
+@media (hover: none) { .todo-actions { opacity: 1; } }
+.todo-actions .skip:hover { color: var(--danger); }
+.todo-menu { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0 30px; }
+.todo-menu button { font-size: 13px; padding: 4px 10px; }
+.todo-menu button.danger { margin-left: auto; }
+.todo-panel { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.date-row { display: flex; align-items: center; gap: 8px; }
+
 /* ---- login ---- */
 .login-page { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .login-card {
@@ -221,4 +299,11 @@ input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent
   .column, .column.new-topic { flex: 0 0 calc(100vw - 24px); min-width: calc(100vw - 24px); max-height: calc(100vh - 80px); }
   .timeline-page { grid-template-columns: 1fr; padding: 12px; }
   .timeline-side { position: static; }
+  .topbar-left { gap: 10px; }
+  .todo-page { padding: 12px; }
+  .todo-grid, .closed-cols { grid-template-columns: 1fr; }
+  .matrix { grid-template-columns: 1fr; }
+  .matrix .axis { display: none; }
+  .quadrant { max-height: none; min-height: 0; }
+  .closed-col { margin-top: 0; max-height: none; }
 }

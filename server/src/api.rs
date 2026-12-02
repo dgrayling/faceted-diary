@@ -5,7 +5,7 @@ use axum::{
     routing::{get, patch},
     Json, Router,
 };
-use shared::{Body, NewColumn, UpdateColumn};
+use shared::{Body, NewColumn, NewTodo, UpdateColumn, UpdateTodo};
 
 use crate::AppState;
 
@@ -17,6 +17,8 @@ pub fn router() -> Router<AppState> {
         .route("/posts/{id}", patch(update_post).delete(delete_post))
         .route("/notes", get(list_notes).post(create_note))
         .route("/notes/{id}", patch(update_note).delete(delete_note))
+        .route("/todos", get(list_todos).post(create_todo))
+        .route("/todos/{id}", patch(update_todo).delete(delete_todo))
 }
 
 pub enum ApiError {
@@ -154,4 +156,52 @@ async fn update_note(
 
 async fn delete_note(State(AppState { db, .. }): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
     deleted(db.lock().await.delete_note(id)?)
+}
+
+// ---- todos ----
+
+/// Trim a deadline and check it is a real "YYYY-MM-DD" date. Empty stays empty (meaning "none").
+fn clean_deadline(d: &str) -> ApiResult<String> {
+    let d = d.trim();
+    if !d.is_empty() && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
+        return Err(ApiError::BadRequest("deadline must be a date like 2026-12-31"));
+    }
+    Ok(d.to_string())
+}
+
+async fn list_todos(State(AppState { db, .. }): State<AppState>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(db.lock().await.list_todos()?))
+}
+
+async fn create_todo(
+    State(AppState { db, .. }): State<AppState>,
+    Json(mut n): Json<NewTodo>,
+) -> ApiResult<impl IntoResponse> {
+    n.title = non_empty(&n.title, "title must not be empty")?;
+    n.deadline = match n.deadline.as_deref().map(clean_deadline).transpose()? {
+        Some(d) if !d.is_empty() => Some(d),
+        _ => None,
+    };
+    Ok((StatusCode::CREATED, Json(db.lock().await.create_todo(&n)?)))
+}
+
+async fn update_todo(
+    State(AppState { db, .. }): State<AppState>,
+    Path(id): Path<i64>,
+    Json(mut u): Json<UpdateTodo>,
+) -> ApiResult<impl IntoResponse> {
+    if let Some(t) = &u.title {
+        u.title = Some(non_empty(t, "title must not be empty")?);
+    }
+    if let Some(d) = &u.deadline {
+        u.deadline = Some(clean_deadline(d)?);
+    }
+    if let Some(r) = &u.reason {
+        u.reason = Some(r.trim().to_string());
+    }
+    found(db.lock().await.update_todo(id, &u)?)
+}
+
+async fn delete_todo(State(AppState { db, .. }): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    deleted(db.lock().await.delete_todo(id)?)
 }

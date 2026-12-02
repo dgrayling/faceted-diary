@@ -236,3 +236,97 @@ async fn notes_crud() {
     let (s, _) = call(&app, "DELETE", &format!("/api/notes/{id}"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn todos_require_login() {
+    let app = fresh_app();
+    for (m, u) in [("GET", "/api/todos"), ("POST", "/api/todos"), ("PATCH", "/api/todos/1"), ("DELETE", "/api/todos/1")] {
+        let (s, _, _) = req(&app, m, u, Some(json!({"title": "x"})), None, "1.1.1.1").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {u}");
+    }
+}
+
+#[tokio::test]
+async fn todo_create_and_validate() {
+    let app = test_app().await;
+    let (s, t) = call(&app, "POST", "/api/todos", Some(json!({"title": "  Book dentist ", "urgent": true, "important": true, "deadline": "2026-12-10"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(t["title"], "Book dentist");
+    assert_eq!(t["urgent"], true);
+    assert_eq!(t["important"], true);
+    assert_eq!(t["deadline"], "2026-12-10");
+    assert_eq!(t["status"], "open");
+    assert_eq!(t["closed_at"], Value::Null);
+
+    // urgent/important/deadline are all optional; a blank deadline means none
+    let (s, t) = call(&app, "POST", "/api/todos", Some(json!({"title": "Read a book", "deadline": ""}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(t["urgent"], false);
+    assert_eq!(t["important"], false);
+    assert_eq!(t["deadline"], Value::Null);
+
+    for bad in [json!({"title": "  "}), json!({"title": "x", "deadline": "next week"}), json!({"title": "x", "deadline": "2026-02-30"})] {
+        let (s, _) = call(&app, "POST", "/api/todos", Some(bad.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn todo_lifecycle() {
+    let app = test_app().await;
+    let (_, t) = call(&app, "POST", "/api/todos", Some(json!({"title": "Gym", "deadline": "2026-12-01"}))).await;
+    let id = t["id"].as_i64().unwrap();
+    let url = format!("/api/todos/{id}");
+
+    // move quadrant and clear the deadline
+    let (s, t) = call(&app, "PATCH", &url, Some(json!({"important": true, "deadline": ""}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(t["important"], true);
+    assert_eq!(t["deadline"], Value::Null);
+    let (s, _) = call(&app, "PATCH", &url, Some(json!({"deadline": "soon"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // done stamps closed_at
+    let (_, t) = call(&app, "PATCH", &url, Some(json!({"status": "done"}))).await;
+    assert_eq!(t["status"], "done");
+    assert!(t["closed_at"].is_string());
+
+    // didn't do, with a reason
+    let (_, t) = call(&app, "PATCH", &url, Some(json!({"status": "skipped", "reason": "  Too tired "}))).await;
+    assert_eq!(t["status"], "skipped");
+    assert_eq!(t["reason"], "Too tired");
+    let closed = t["closed_at"].clone();
+    // editing the reason keeps closed_at; a blank reason clears it
+    let (_, t) = call(&app, "PATCH", &url, Some(json!({"reason": "   "}))).await;
+    assert_eq!(t["reason"], Value::Null);
+    assert_eq!(t["closed_at"], closed);
+
+    // reopening clears closed_at and reason
+    call(&app, "PATCH", &url, Some(json!({"reason": "busy"}))).await;
+    let (_, t) = call(&app, "PATCH", &url, Some(json!({"status": "open"}))).await;
+    assert_eq!(t["status"], "open");
+    assert_eq!(t["closed_at"], Value::Null);
+    assert_eq!(t["reason"], Value::Null);
+
+    let (s, _) = call(&app, "PATCH", "/api/todos/999", Some(json!({"status": "done"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&app, "DELETE", &url, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&app, "DELETE", &url, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn todos_list_order() {
+    let app = test_app().await;
+    let mk = |title: &str, deadline: Option<&str>| json!({"title": title, "deadline": deadline});
+    call(&app, "POST", "/api/todos", Some(mk("undated", None))).await;
+    call(&app, "POST", "/api/todos", Some(mk("later", Some("2027-01-01")))).await;
+    let (_, closed) = call(&app, "POST", "/api/todos", Some(mk("closed", Some("2020-01-01")))).await;
+    call(&app, "POST", "/api/todos", Some(mk("sooner", Some("2026-12-05")))).await;
+    call(&app, "PATCH", &format!("/api/todos/{}", closed["id"]), Some(json!({"status": "done"}))).await;
+
+    let (_, list) = call(&app, "GET", "/api/todos", None).await;
+    let titles: Vec<&str> = list.as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["sooner", "later", "undated", "closed"]);
+}

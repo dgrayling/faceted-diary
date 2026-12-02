@@ -1,7 +1,7 @@
 //! SQLite storage. A single connection behind a mutex is plenty for a one-person diary.
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use shared::{Column, Note, Post, UpdateColumn};
+use shared::{Column, NewTodo, Note, Post, Todo, TodoStatus, UpdateColumn, UpdateTodo};
 
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE columns (
@@ -34,6 +34,19 @@ CREATE TABLE sessions (
     token_hash TEXT    PRIMARY KEY,
     created_at TEXT    NOT NULL,
     expires_at INTEGER NOT NULL
+);
+"#, r#"
+CREATE TABLE todos (
+    id         INTEGER PRIMARY KEY,
+    title      TEXT    NOT NULL,
+    urgent     INTEGER NOT NULL DEFAULT 0,
+    important  INTEGER NOT NULL DEFAULT 0,
+    deadline   TEXT,
+    status     TEXT    NOT NULL DEFAULT 'open',
+    reason     TEXT,
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL,
+    closed_at  TEXT
 );
 "#];
 
@@ -244,6 +257,105 @@ impl Db {
 
     pub fn delete_note(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM notes WHERE id = ?1", params![id])? > 0)
+    }
+
+    // ---- todos ----
+
+    const TODO_SELECT: &'static str = "SELECT id, title, urgent, important, deadline, status, reason,
+            created_at, updated_at, closed_at FROM todos";
+
+    fn todo_row(r: &Row) -> rusqlite::Result<Todo> {
+        let status: String = r.get(5)?;
+        Ok(Todo {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            urgent: r.get(2)?,
+            important: r.get(3)?,
+            deadline: r.get(4)?,
+            status: TodoStatus::parse(&status).unwrap_or(TodoStatus::Open),
+            reason: r.get(6)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+            closed_at: r.get(9)?,
+        })
+    }
+
+    /// Open items first (soonest deadline first, undated last), then closed items, most recent first.
+    pub fn list_todos(&self) -> Result<Vec<Todo>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{} ORDER BY status != 'open',
+                CASE WHEN status = 'open' THEN deadline IS NULL END,
+                CASE WHEN status = 'open' THEN deadline END,
+                CASE WHEN status = 'open' THEN created_at END,
+                closed_at DESC, id DESC",
+            Self::TODO_SELECT
+        ))?;
+        let rows = stmt.query_map([], Self::todo_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_todo(&self, id: i64) -> Result<Option<Todo>> {
+        Ok(self
+            .conn
+            .query_row(&format!("{} WHERE id = ?1", Self::TODO_SELECT), params![id], Self::todo_row)
+            .optional()?)
+    }
+
+    /// `n` must already be validated (non-empty title, well-formed deadline).
+    pub fn create_todo(&self, n: &NewTodo) -> Result<Todo> {
+        let ts = now();
+        self.conn.execute(
+            "INSERT INTO todos (title, urgent, important, deadline, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![n.title, n.urgent, n.important, n.deadline, ts],
+        )?;
+        Ok(self.get_todo(self.conn.last_insert_rowid())?.expect("just inserted"))
+    }
+
+    /// `u` must already be validated. An empty `deadline` or `reason` clears it.
+    /// Closing an item stamps `closed_at`; reopening clears `closed_at` and `reason`.
+    pub fn update_todo(&self, id: i64, u: &UpdateTodo) -> Result<Option<Todo>> {
+        let Some(current) = self.get_todo(id)? else { return Ok(None) };
+        let ts = now();
+        let blank_to_null = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        if let Some(t) = &u.title {
+            self.conn.execute("UPDATE todos SET title = ?1 WHERE id = ?2", params![t, id])?;
+        }
+        if let Some(v) = u.urgent {
+            self.conn.execute("UPDATE todos SET urgent = ?1 WHERE id = ?2", params![v, id])?;
+        }
+        if let Some(v) = u.important {
+            self.conn.execute("UPDATE todos SET important = ?1 WHERE id = ?2", params![v, id])?;
+        }
+        if let Some(d) = &u.deadline {
+            self.conn
+                .execute("UPDATE todos SET deadline = ?1 WHERE id = ?2", params![blank_to_null(d), id])?;
+        }
+        if let Some(s) = u.status {
+            if s != current.status {
+                if s == TodoStatus::Open {
+                    self.conn.execute(
+                        "UPDATE todos SET status = 'open', closed_at = NULL, reason = NULL WHERE id = ?1",
+                        params![id],
+                    )?;
+                } else {
+                    self.conn.execute(
+                        "UPDATE todos SET status = ?1, closed_at = ?2 WHERE id = ?3",
+                        params![s.as_str(), ts, id],
+                    )?;
+                }
+            }
+        }
+        if let Some(r) = &u.reason {
+            self.conn
+                .execute("UPDATE todos SET reason = ?1 WHERE id = ?2", params![blank_to_null(r), id])?;
+        }
+        self.conn.execute("UPDATE todos SET updated_at = ?1 WHERE id = ?2", params![ts, id])?;
+        self.get_todo(id)
+    }
+
+    pub fn delete_todo(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM todos WHERE id = ?1", params![id])? > 0)
     }
 
     // ---- auth ----

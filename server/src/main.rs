@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use server::db::Db;
 
 #[derive(Parser)]
-#[command(name = "diary", about = "Faceted diary server")]
+#[command(name = "diary", about = "The Diary server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
