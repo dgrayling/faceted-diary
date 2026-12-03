@@ -17,6 +17,9 @@ pub struct Post {
     pub id: i64,
     pub column_id: i64,
     pub body: String,
+    /// Manual sort order within its column (lowest first).
+    #[serde(default)]
+    pub position: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -25,6 +28,9 @@ pub struct Post {
 pub struct Note {
     pub id: i64,
     pub body: String,
+    /// Manual sort order (lowest first).
+    #[serde(default)]
+    pub position: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -86,6 +92,9 @@ pub struct Todo {
     pub status: TodoStatus,
     /// Optional reason, for items marked "didn't do".
     pub reason: Option<String>,
+    /// Manual sort order within its list (lowest first).
+    #[serde(default)]
+    pub position: i64,
     pub created_at: String,
     pub updated_at: String,
     /// When the item was marked done or didn't do.
@@ -118,4 +127,10 @@ pub struct UpdateTodo {
     pub status: Option<TodoStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Body for the reorder endpoints: the ids of one list, in their new order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Order {
+    pub ids: Vec<i64>,
 }

@@ -1,7 +1,7 @@
 //! Thin typed wrappers around the diary JSON API.
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::{de::DeserializeOwned, Serialize};
-use shared::{Body, Column, NewColumn, NewTodo, Note, Post, Todo, UpdateColumn, UpdateTodo};
+use shared::{Body, Column, NewColumn, NewTodo, Note, Order, Post, Todo, UpdateColumn, UpdateTodo};
 
 pub type ApiResult<T> = Result<T, String>;
 
@@ -31,6 +31,26 @@ async fn json_body<B: Serialize, T: DeserializeOwned>(req: RequestBuilder, body:
 
 async fn delete(url: &str) -> ApiResult<()> {
     check(Request::delete(url).send().await).await.map(|_| ())
+}
+
+/// Save the new order of one list.
+async fn put_order(url: &str, ids: Vec<i64>) -> ApiResult<()> {
+    let req = Request::put(url).json(&Order { ids }).map_err(|e| e.to_string())?;
+    check(req.send().await).await.map(|_| ())
+}
+
+pub async fn order_columns(ids: Vec<i64>) -> ApiResult<()> {
+    put_order("/api/columns/order", ids).await
+}
+/// Order a column's posts; posts from other columns in `ids` move into it.
+pub async fn order_posts(column_id: i64, ids: Vec<i64>) -> ApiResult<()> {
+    put_order(&format!("/api/columns/{column_id}/posts/order"), ids).await
+}
+pub async fn order_notes(ids: Vec<i64>) -> ApiResult<()> {
+    put_order("/api/notes/order", ids).await
+}
+pub async fn order_todos(ids: Vec<i64>) -> ApiResult<()> {
+    put_order("/api/todos/order", ids).await
 }
 
 pub async fn list_columns() -> ApiResult<Vec<Column>> {

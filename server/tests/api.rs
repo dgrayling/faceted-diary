@@ -316,17 +316,72 @@ async fn todo_lifecycle() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+fn titles(list: &Value, field: &str) -> Vec<String> {
+    list.as_array().unwrap().iter().map(|t| t[field].as_str().unwrap().to_string()).collect()
+}
+
 #[tokio::test]
 async fn todos_list_order() {
     let app = test_app().await;
-    let mk = |title: &str, deadline: Option<&str>| json!({"title": title, "deadline": deadline});
-    call(&app, "POST", "/api/todos", Some(mk("undated", None))).await;
-    call(&app, "POST", "/api/todos", Some(mk("later", Some("2027-01-01")))).await;
-    let (_, closed) = call(&app, "POST", "/api/todos", Some(mk("closed", Some("2020-01-01")))).await;
-    call(&app, "POST", "/api/todos", Some(mk("sooner", Some("2026-12-05")))).await;
-    call(&app, "PATCH", &format!("/api/todos/{}", closed["id"]), Some(json!({"status": "done"}))).await;
-
+    let mk = |title: &str| json!({"title": title});
+    let (_, a) = call(&app, "POST", "/api/todos", Some(mk("a"))).await;
+    let (_, b) = call(&app, "POST", "/api/todos", Some(mk("b"))).await;
+    let (_, c) = call(&app, "POST", "/api/todos", Some(mk("c"))).await;
     let (_, list) = call(&app, "GET", "/api/todos", None).await;
-    let titles: Vec<&str> = list.as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["sooner", "later", "undated", "closed"]);
+    assert_eq!(titles(&list, "title"), ["a", "b", "c"], "new items go to the end");
+
+    let ids = json!({"ids": [c["id"], a["id"], b["id"]]});
+    let (s, _) = call(&app, "PUT", "/api/todos/order", Some(ids)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, list) = call(&app, "GET", "/api/todos", None).await;
+    assert_eq!(titles(&list, "title"), ["c", "a", "b"]);
+
+    // closing puts an item first; reopening or changing quadrant puts it last
+    call(&app, "PATCH", &format!("/api/todos/{}", b["id"]), Some(json!({"status": "done"}))).await;
+    let (_, list) = call(&app, "GET", "/api/todos", None).await;
+    assert_eq!(titles(&list, "title"), ["b", "c", "a"]);
+    call(&app, "PATCH", &format!("/api/todos/{}", c["id"]), Some(json!({"urgent": true}))).await;
+    let (_, list) = call(&app, "GET", "/api/todos", None).await;
+    assert_eq!(titles(&list, "title"), ["b", "a", "c"]);
+}
+
+#[tokio::test]
+async fn notes_reorder() {
+    let app = test_app().await;
+    let (_, a) = call(&app, "POST", "/api/notes", Some(json!({"body": "a"}))).await;
+    let (_, b) = call(&app, "POST", "/api/notes", Some(json!({"body": "b"}))).await;
+    let (_, list) = call(&app, "GET", "/api/notes", None).await;
+    assert_eq!(titles(&list, "body"), ["b", "a"], "new notes on top");
+    call(&app, "PUT", "/api/notes/order", Some(json!({"ids": [a["id"], b["id"]]}))).await;
+    call(&app, "POST", "/api/notes", Some(json!({"body": "c"}))).await;
+    let (_, list) = call(&app, "GET", "/api/notes", None).await;
+    assert_eq!(titles(&list, "body"), ["c", "a", "b"]);
+}
+
+#[tokio::test]
+async fn posts_reorder_and_move_between_columns() {
+    let app = test_app().await;
+    let (_, c1) = call(&app, "POST", "/api/columns", Some(json!({"title": "One"}))).await;
+    let (_, c2) = call(&app, "POST", "/api/columns", Some(json!({"title": "Two"}))).await;
+    let (c1, c2) = (c1["id"].as_i64().unwrap(), c2["id"].as_i64().unwrap());
+    let (_, p1) = call(&app, "POST", &format!("/api/columns/{c1}/posts"), Some(json!({"body": "p1"}))).await;
+    let (_, p2) = call(&app, "POST", &format!("/api/columns/{c1}/posts"), Some(json!({"body": "p2"}))).await;
+    let (_, q1) = call(&app, "POST", &format!("/api/columns/{c2}/posts"), Some(json!({"body": "q1"}))).await;
+
+    // move p2 into column two, below q1
+    let (s, _) = call(&app, "PUT", &format!("/api/columns/{c2}/posts/order"), Some(json!({"ids": [q1["id"], p2["id"]]}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, l1) = call(&app, "GET", &format!("/api/columns/{c1}/posts"), None).await;
+    let (_, l2) = call(&app, "GET", &format!("/api/columns/{c2}/posts"), None).await;
+    assert_eq!(titles(&l1, "body"), ["p1"]);
+    assert_eq!(titles(&l2, "body"), ["q1", "p2"]);
+    assert_eq!(l2[1]["column_id"], c2);
+    let _ = p1;
+
+    let (s, _) = call(&app, "PUT", "/api/columns/999/posts/order", Some(json!({"ids": []}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    call(&app, "PUT", "/api/columns/order", Some(json!({"ids": [c2, c1]}))).await;
+    let (_, cols) = call(&app, "GET", "/api/columns", None).await;
+    assert_eq!(titles(&cols, "title"), ["Two", "One"]);
 }

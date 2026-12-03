@@ -1,6 +1,10 @@
 mod api;
+mod dnd;
 mod time;
 
+use std::collections::HashMap;
+
+use dnd::{List, TodoList};
 use leptos::{prelude::*, task::spawn_local};
 use shared::{Column, NewTodo, Note, Post, Todo, TodoStatus, UpdateColumn, UpdateTodo};
 
@@ -23,6 +27,8 @@ enum Auth {
 struct Store {
     columns: RwSignal<Vec<Column>>,
     notes: RwSignal<Vec<Note>>,
+    /// Posts per topic column, in manual order.
+    posts: RwSignal<HashMap<i64, Vec<Post>>>,
     todos: RwSignal<Vec<Todo>>,
     error: RwSignal<Option<String>>,
     view: RwSignal<View>,
@@ -65,6 +71,16 @@ impl Store {
         });
     }
 
+    fn load_posts(self, column_id: i64) {
+        spawn_local(async move {
+            if let Some(p) = self.report(api::list_posts(column_id).await) {
+                self.posts.update(|m| {
+                    m.insert(column_id, p);
+                });
+            }
+        });
+    }
+
     fn reload_todos(self) {
         spawn_local(async move {
             if let Some(t) = self.report(api::list_todos().await) {
@@ -103,6 +119,7 @@ fn App() -> impl IntoView {
     let store = Store {
         columns: RwSignal::new(vec![]),
         notes: RwSignal::new(vec![]),
+        posts: RwSignal::new(HashMap::new()),
         todos: RwSignal::new(vec![]),
         error: RwSignal::new(None),
         view: RwSignal::new(View::Board),
@@ -110,6 +127,7 @@ fn App() -> impl IntoView {
         auth: RwSignal::new(Auth::Checking),
     };
     provide_context(store);
+    dnd::init(move |d| handle_drop(store, d));
     spawn_local(async move {
         let ok = api::session().await.is_ok();
         store.auth.set(if ok { Auth::LoggedIn } else { Auth::LoggedOut });
@@ -124,6 +142,7 @@ fn App() -> impl IntoView {
         Auth::LoggedOut => {
             store.columns.set(vec![]);
             store.notes.set(vec![]);
+            store.posts.set(HashMap::new());
             store.todos.set(vec![]);
             store.view.set(View::Board);
         }
@@ -256,7 +275,7 @@ fn Board() -> impl IntoView {
             .collect::<Vec<_>>()
     };
     view! {
-        <main class="board">
+        <main class="board" data-list=List::Columns.key() data-items="">
             <NotesColumn />
             <For each=visible key=|c| c.id let:col>
                 <TopicColumn id=col.id />
@@ -311,6 +330,127 @@ fn Composer(
     }
 }
 
+/// Drag handle for a list item (see `dnd`).
+#[component]
+fn Grip(list: List, id: i64) -> impl IntoView {
+    view! {
+        <span class="grip" title="Drag to move" aria-hidden="true" on:pointerdown=move |ev| dnd::start(&ev, list, id)>
+            "⠿"
+        </span>
+    }
+}
+
+/// Move the item at `from` so it sits at `to` among the others.
+fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    let item = v.remove(from);
+    v.insert(to.min(v.len()), item);
+}
+
+/// Apply a finished drag: update the local state at once, then save the new order.
+fn handle_drop(store: Store, d: dnd::Drop) {
+    match (d.from, d.to) {
+        (List::Notes, List::Notes) => {
+            let mut v = store.notes.get_untracked();
+            let Some(i) = v.iter().position(|n| n.id == d.id) else { return };
+            move_item(&mut v, i, d.index);
+            let ids = v.iter().map(|n| n.id).collect();
+            store.notes.set(v);
+            spawn_local(async move {
+                if store.report(api::order_notes(ids).await).is_none() {
+                    store.reload_notes();
+                }
+            });
+        }
+        (List::Posts(from), List::Posts(to)) => {
+            let mut m = store.posts.get_untracked();
+            let Some(src) = m.get_mut(&from) else { return };
+            let Some(i) = src.iter().position(|p| p.id == d.id) else { return };
+            let mut post = src.remove(i);
+            post.column_id = to;
+            let dst = m.entry(to).or_default();
+            dst.insert(d.index.min(dst.len()), post);
+            let ids = dst.iter().map(|p| p.id).collect();
+            store.posts.set(m);
+            spawn_local(async move {
+                let ok = store.report(api::order_posts(to, ids).await).is_some();
+                if !ok || from != to {
+                    store.load_posts(from);
+                    store.load_posts(to);
+                    store.reload_columns();
+                }
+            });
+        }
+        (List::Columns, List::Columns) => {
+            // `d.index` counts visible columns only; hidden (archived) ones keep their places.
+            let show = store.show_archived.get_untracked();
+            let mut all = store.columns.get_untracked();
+            let Some(i) = all.iter().position(|c| c.id == d.id) else { return };
+            let col = all.remove(i);
+            let visible: Vec<i64> = all.iter().filter(|c| show || !c.archived).map(|c| c.id).collect();
+            let index_of = |id: i64| all.iter().position(|c| c.id == id);
+            let at = match visible.get(d.index) {
+                Some(&anchor) => index_of(anchor),
+                None => visible.last().and_then(|&l| index_of(l)).map(|p| p + 1),
+            }
+            .unwrap_or(all.len());
+            all.insert(at, col);
+            for (i, c) in all.iter_mut().enumerate() {
+                c.position = i as i64;
+            }
+            let ids = all.iter().map(|c| c.id).collect();
+            store.columns.set(all);
+            spawn_local(async move {
+                store.report(api::order_columns(ids).await);
+                store.reload_columns();
+            });
+        }
+        (List::Todos(_), List::Todos(to)) => {
+            let mut all = store.todos.get_untracked();
+            let Some(i) = all.iter().position(|t| t.id == d.id) else { return };
+            let mut t = all.remove(i);
+            let mut u = UpdateTodo::default();
+            let status = match to {
+                TodoList::Quadrant { urgent, important } => {
+                    if (t.urgent, t.important) != (urgent, important) {
+                        (t.urgent, t.important) = (urgent, important);
+                        (u.urgent, u.important) = (Some(urgent), Some(important));
+                    }
+                    TodoStatus::Open
+                }
+                TodoList::Done => TodoStatus::Done,
+                TodoList::Skipped => TodoStatus::Skipped,
+            };
+            if t.status != status {
+                t.status = status;
+                u.status = Some(status);
+                if status == TodoStatus::Open {
+                    t.reason = None;
+                    t.closed_at = None;
+                }
+            }
+            let changed = u.urgent.is_some() || u.status.is_some();
+            let mut ids: Vec<i64> = all.iter().filter(|x| todo_list(x) == to).map(|x| x.id).collect();
+            ids.insert(d.index.min(ids.len()), t.id);
+            all.push(t);
+            for x in all.iter_mut() {
+                if let Some(p) = ids.iter().position(|&id| id == x.id) {
+                    x.position = p as i64;
+                }
+            }
+            all.sort_by_key(|x| (x.position, x.id));
+            store.todos.set(all);
+            let id = d.id;
+            spawn_local(async move {
+                if !changed || store.report(api::update_todo(id, u).await).is_some() {
+                    store.report(api::order_todos(ids).await);
+                }
+                store.reload_todos();
+            });
+        }
+        _ => {}
+    }
+}
+
 /// One dated entry (post or note) with inline edit and delete.
 #[component]
 fn Entry(
@@ -319,6 +459,9 @@ fn Entry(
     edited: bool,
     on_save: Callback<String>,
     on_delete: Callback<()>,
+    /// The list and id to drag this entry by; `None` makes it fixed.
+    #[prop(optional)]
+    drag: Option<(List, i64)>,
 ) -> impl IntoView {
     let editing = RwSignal::new(false);
     let confirm_delete = RwSignal::new(false);
@@ -326,8 +469,9 @@ fn Entry(
     let body_for_cancel = body.clone();
 
     view! {
-        <article class="entry">
+        <article class="entry" data-item=drag.map(|(_, id)| id.to_string())>
             <div class="entry-head">
+                {drag.map(|(list, id)| view! { <Grip list=list id=id /> })}
                 <time>{date_label}</time>
                 {edited.then(|| view! { <span class="edited">"edited"</span> })}
                 <div class="entry-actions">
@@ -404,13 +548,13 @@ fn NotesColumn() -> impl IntoView {
         });
     });
     view! {
-        <section class="column notes">
+        <section class="column notes" data-list=List::Notes.key()>
             <div class="column-head">
                 <h2>"Notes"</h2>
                 <span class="meta">"General insights"</span>
             </div>
             <Composer placeholder="An insight, a thought…" button="Add note" on_submit=add />
-            <div class="entries">
+            <div class="entries" data-items="">
                 <For
                     each=move || store.notes.get()
                     key=|n| (n.id, n.updated_at.clone())
@@ -423,6 +567,7 @@ fn NotesColumn() -> impl IntoView {
                                 body=note.body.clone()
                                 date_label=time::full(&note.created_at)
                                 edited=note.updated_at != note.created_at
+                                drag=(List::Notes, id)
                                 on_save=Callback::new(move |b: String| spawn_local(async move {
                                     if store.report(api::update_note(id, b).await).is_some() {
                                         store.reload_notes();
@@ -447,14 +592,6 @@ fn NotesColumn() -> impl IntoView {
 
 // ---------------------------------------------------------------- topics
 
-fn load_posts(store: Store, id: i64, posts: RwSignal<Vec<Post>>) {
-    spawn_local(async move {
-        if let Some(p) = store.report(api::list_posts(id).await) {
-            posts.set(p);
-        }
-    });
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Closed,
@@ -467,13 +604,13 @@ enum Menu {
 fn TopicColumn(id: i64) -> impl IntoView {
     let store = Store::get();
     let col = Memo::new(move |_| store.columns.with(|cs| cs.iter().find(|c| c.id == id).cloned()));
-    let posts = RwSignal::new(Vec::<Post>::new());
-    load_posts(store, id, posts);
+    let posts = move || store.posts.with(|m| m.get(&id).cloned().unwrap_or_default());
+    store.load_posts(id);
 
     let add = Callback::new(move |body: String| {
         spawn_local(async move {
             if store.report(api::create_post(id, body).await).is_some() {
-                load_posts(store, id, posts);
+                store.load_posts(id);
                 store.reload_columns();
             }
         });
@@ -483,8 +620,9 @@ fn TopicColumn(id: i64) -> impl IntoView {
     let archived = move || col.with(|c| c.as_ref().is_some_and(|c| c.archived));
 
     view! {
-        <section class="column topic" class:archived=archived>
+        <section class="column topic" class:archived=archived data-item=id data-list=List::Posts(id).key()>
             <div class="column-head">
+                <Grip list=List::Columns id=id />
                 <h2 class="clickable" title="Open timeline" on:click=move |_| store.view.set(View::Timeline(id))>
                     {title}
                 </h2>
@@ -497,8 +635,8 @@ fn TopicColumn(id: i64) -> impl IntoView {
                 <TopicMenu id=id col=col />
             </div>
             <Composer placeholder="What's happening with this?" button="Add" on_submit=add />
-            <div class="entries">
-                <For each=move || posts.get() key=|p| (p.id, p.updated_at.clone()) let:post>
+            <div class="entries" data-items="">
+                <For each=posts key=|p| (p.id, p.updated_at.clone()) let:post>
                     {
                         let pid = post.id;
                         view! {
@@ -506,14 +644,15 @@ fn TopicColumn(id: i64) -> impl IntoView {
                                 body=post.body.clone()
                                 date_label=time::full(&post.created_at)
                                 edited=post.updated_at != post.created_at
+                                drag=(List::Posts(id), pid)
                                 on_save=Callback::new(move |b: String| spawn_local(async move {
                                     if store.report(api::update_post(pid, b).await).is_some() {
-                                        load_posts(store, id, posts);
+                                        store.load_posts(id);
                                     }
                                 }))
                                 on_delete=Callback::new(move |_| spawn_local(async move {
                                     if store.report(api::delete_post(pid).await).is_some() {
-                                        load_posts(store, id, posts);
+                                        store.load_posts(id);
                                         store.reload_columns();
                                     }
                                 }))
@@ -521,7 +660,7 @@ fn TopicColumn(id: i64) -> impl IntoView {
                         }
                     }
                 </For>
-                <Show when=move || posts.with(|p| p.is_empty())>
+                <Show when=move || store.posts.with(|m| m.get(&id).is_none_or(|p| p.is_empty()))>
                     <p class="empty">"Nothing here yet. Add the first entry above."</p>
                 </Show>
             </div>
@@ -677,13 +816,17 @@ fn NewTopicColumn() -> impl IntoView {
 fn Timeline(id: i64) -> impl IntoView {
     let store = Store::get();
     let col = Memo::new(move |_| store.columns.with(|cs| cs.iter().find(|c| c.id == id).cloned()));
-    let posts = RwSignal::new(Vec::<Post>::new());
-    load_posts(store, id, posts);
+    // The timeline is always chronological, whatever order the board shows: oldest first.
+    let posts = Memo::new(move |_| {
+        let mut ps = store.posts.with(|m| m.get(&id).cloned().unwrap_or_default());
+        ps.sort_by(|a, b| (&a.created_at, a.id).cmp(&(&b.created_at, b.id)));
+        ps
+    });
+    store.load_posts(id);
 
-    // Oldest first, grouped by month.
+    // Grouped by month.
     let groups = Memo::new(move |_| {
-        let mut ps = posts.get();
-        ps.reverse();
+        let ps = posts.get();
         let mut out: Vec<(String, Vec<(Post, Option<String>)>)> = vec![];
         let mut prev: Option<String> = None;
         for p in ps {
@@ -701,7 +844,7 @@ fn Timeline(id: i64) -> impl IntoView {
     let add = Callback::new(move |body: String| {
         spawn_local(async move {
             if store.report(api::create_post(id, body).await).is_some() {
-                load_posts(store, id, posts);
+                store.load_posts(id);
                 store.reload_columns();
             }
         });
@@ -716,9 +859,9 @@ fn Timeline(id: i64) -> impl IntoView {
                 <h2>{title}</h2>
                 {move || {
                     let ps = posts.get();
-                    let first = ps.last().map(|p| time::full(&p.created_at));
-                    let last = ps.first().map(|p| time::full(&p.created_at));
-                    let span = match (ps.last(), ps.first()) {
+                    let first = ps.first().map(|p| time::full(&p.created_at));
+                    let last = ps.last().map(|p| time::full(&p.created_at));
+                    let span = match (ps.first(), ps.last()) {
                         (Some(a), Some(b)) if ps.len() > 1 => Some(time::gap(&a.created_at, &b.created_at).replace(" later", "")),
                         _ => None,
                     };
@@ -760,12 +903,12 @@ fn Timeline(id: i64) -> impl IntoView {
                                             edited=p.updated_at != p.created_at
                                             on_save=Callback::new(move |b: String| spawn_local(async move {
                                                 if store.report(api::update_post(pid, b).await).is_some() {
-                                                    load_posts(store, id, posts);
+                                                    store.load_posts(id);
                                                 }
                                             }))
                                             on_delete=Callback::new(move |_| spawn_local(async move {
                                                 if store.report(api::delete_post(pid).await).is_some() {
-                                                    load_posts(store, id, posts);
+                                                    store.load_posts(id);
                                                     store.reload_columns();
                                                 }
                                             }))
@@ -797,6 +940,15 @@ fn quadrant_name(urgent: bool, important: bool) -> &'static str {
         .find(|q| q.0 == urgent && q.1 == important)
         .map(|q| q.2)
         .unwrap_or_default()
+}
+
+/// Which list (quadrant, done or didn't do) a to-do shows in.
+fn todo_list(t: &Todo) -> TodoList {
+    match t.status {
+        TodoStatus::Open => TodoList::Quadrant { urgent: t.urgent, important: t.important },
+        TodoStatus::Done => TodoList::Done,
+        TodoStatus::Skipped => TodoList::Skipped,
+    }
 }
 
 #[component]
@@ -881,22 +1033,34 @@ fn AddTodo() -> impl IntoView {
 fn Quadrant(idx: usize) -> impl IntoView {
     let store = Store::get();
     let (urgent, important, name, hint, class) = QUADRANTS[idx];
+    let list = TodoList::Quadrant { urgent, important };
     let items = move || {
-        store.todos.with(|ts| {
-            ts.iter()
-                .filter(|t| t.status == TodoStatus::Open && t.urgent == urgent && t.important == important)
-                .cloned()
-                .collect::<Vec<_>>()
-        })
+        store
+            .todos
+            .with(|ts| ts.iter().filter(|t| todo_list(t) == list).cloned().collect::<Vec<_>>())
+    };
+    let text = RwSignal::new(String::new());
+    let add = move || {
+        let title = text.get_untracked();
+        if title.trim().is_empty() {
+            return;
+        }
+        text.set(String::new());
+        spawn_local(async move {
+            let new = NewTodo { title, urgent, important, deadline: None };
+            if store.report(api::create_todo(new).await).is_some() {
+                store.reload_todos();
+            }
+        });
     };
     view! {
-        <section class=format!("column quadrant {class}")>
+        <section class=format!("column quadrant {class}") data-list=List::Todos(list).key()>
             <div class="column-head">
                 <h2>{name}</h2>
                 <span class="meta">{hint}</span>
                 <span class="tally">{move || items().len()}</span>
             </div>
-            <div class="entries">
+            <div class="entries" data-items="">
                 <For each=items key=|t| (t.id, t.updated_at.clone()) let:todo>
                     <TodoCard todo=todo />
                 </For>
@@ -904,6 +1068,17 @@ fn Quadrant(idx: usize) -> impl IntoView {
                     <p class="empty">"Nothing here."</p>
                 </Show>
             </div>
+            <form class="quick-add" on:submit=move |ev| { ev.prevent_default(); add(); }>
+                <input
+                    placeholder=format!("+ Add to {name}…")
+                    prop:value=move || text.get()
+                    on:input=move |ev| text.set(event_target_value(&ev))
+                    on:keydown=move |ev| if ev.key() == "Escape" { text.set(String::new()) }
+                />
+                <Show when=move || text.with(|t| !t.trim().is_empty())>
+                    <button class="primary" type="submit">"Add"</button>
+                </Show>
+            </form>
         </section>
     }
 }
@@ -911,9 +1086,9 @@ fn Quadrant(idx: usize) -> impl IntoView {
 #[component]
 fn ClosedColumn(status: TodoStatus) -> impl IntoView {
     let store = Store::get();
-    let (name, hint, class) = match status {
-        TodoStatus::Done => ("Done", "Ticked off", "closed-done"),
-        _ => ("Didn't do", "And why, if you like", "closed-skipped"),
+    let (name, hint, class, list) = match status {
+        TodoStatus::Done => ("Done", "Ticked off", "closed-done", TodoList::Done),
+        _ => ("Didn't do", "And why, if you like", "closed-skipped", TodoList::Skipped),
     };
     let items = move || {
         store
@@ -921,13 +1096,13 @@ fn ClosedColumn(status: TodoStatus) -> impl IntoView {
             .with(|ts| ts.iter().filter(|t| t.status == status).cloned().collect::<Vec<_>>())
     };
     view! {
-        <section class=format!("column closed-col {class}")>
+        <section class=format!("column closed-col {class}") data-list=List::Todos(list).key()>
             <div class="column-head">
                 <h2>{name}</h2>
                 <span class="meta">{hint}</span>
                 <span class="tally">{move || items().len()}</span>
             </div>
-            <div class="entries">
+            <div class="entries" data-items="">
                 <For each=items key=|t| (t.id, t.updated_at.clone()) let:todo>
                     <TodoCard todo=todo />
                 </For>
@@ -1016,10 +1191,12 @@ fn TodoCard(todo: Todo) -> impl IntoView {
         }
     });
     let reason = todo.reason.clone().filter(|_| status == TodoStatus::Skipped);
+    let list = List::Todos(todo_list(&todo));
 
     view! {
-        <article class="todo" class:closed=!is_open class:done=status == TodoStatus::Done>
+        <article class="todo" class:closed=!is_open class:done=status == TodoStatus::Done data-item=id>
             <div class="todo-row">
+                <Grip list=list id=id />
                 {if is_open {
                     view! {
                         <button class="check" title="Mark done" on:click=move |_| set_status(TodoStatus::Done)></button>

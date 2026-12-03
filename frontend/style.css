@@ -280,6 +280,37 @@ input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent
 .todo-panel { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .date-row { display: flex; align-items: center; gap: 8px; }
 
+.quick-add { display: flex; gap: 6px; }
+.quick-add input { padding: 6px 10px; background: transparent; border-style: dashed; }
+.quick-add input:focus { background: var(--panel); border-style: solid; }
+.quick-add button { flex: none; padding: 4px 12px; }
+
+/* ---- drag and drop ---- */
+.grip {
+  flex: none; cursor: grab; color: var(--muted); opacity: 0.35;
+  font-size: 15px; line-height: 1; padding: 2px 3px; margin-left: -4px; border-radius: 4px;
+  touch-action: none; user-select: none; -webkit-user-select: none; transition: opacity 0.15s;
+}
+.grip:hover { opacity: 1; background: var(--line); }
+.entry:hover .grip, .todo:hover .grip, .column-head:hover .grip { opacity: 0.8; }
+@media (hover: none) { .grip { opacity: 0.6; font-size: 18px; padding: 4px 6px; } }
+.todo-row .grip { margin-top: 1px; }
+.column-head .grip { align-self: center; }
+
+body.dragging, body.dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
+body.dragging .board { scroll-snap-type: none; }
+.drag-src { opacity: 0.35; }
+.drag-ghost {
+  position: fixed; z-index: 1000; pointer-events: none; margin: 0;
+  max-height: 50vh; overflow: hidden;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); transform: rotate(1.5deg); opacity: 0.95;
+}
+.drop-line {
+  position: fixed; z-index: 999; pointer-events: none; display: none;
+  background: var(--accent); border-radius: 2px;
+}
+.drop-target:not(.board) { outline: 2px dashed color-mix(in srgb, var(--accent) 50%, transparent); outline-offset: 2px; }
+
 /* ---- login ---- */
 .login-page { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .login-card {

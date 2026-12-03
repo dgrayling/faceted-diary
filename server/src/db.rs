@@ -3,6 +3,9 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use shared::{Column, NewTodo, Note, Post, Todo, TodoStatus, UpdateColumn, UpdateTodo};
 
+const POST_SELECT: &str = "SELECT id, column_id, body, position, created_at, updated_at FROM posts";
+const NOTE_SELECT: &str = "SELECT id, body, position, created_at, updated_at FROM notes";
+
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE columns (
     id         INTEGER PRIMARY KEY,
@@ -48,6 +51,26 @@ CREATE TABLE todos (
     updated_at TEXT    NOT NULL,
     closed_at  TEXT
 );
+"#, r#"
+ALTER TABLE notes ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE posts ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE todos ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+UPDATE notes SET position = (
+    SELECT COUNT(*) FROM notes n
+    WHERE n.created_at > notes.created_at OR (n.created_at = notes.created_at AND n.id > notes.id));
+UPDATE posts SET position = (
+    SELECT COUNT(*) FROM posts p
+    WHERE p.column_id = posts.column_id
+      AND (p.created_at > posts.created_at OR (p.created_at = posts.created_at AND p.id > posts.id)));
+UPDATE todos SET position = (
+    SELECT r.rn FROM (
+        SELECT id, ROW_NUMBER() OVER (ORDER BY status != 'open',
+            CASE WHEN status = 'open' THEN deadline IS NULL END,
+            CASE WHEN status = 'open' THEN deadline END,
+            CASE WHEN status = 'open' THEN created_at END,
+            closed_at DESC, id DESC) AS rn
+        FROM todos) r
+    WHERE r.id = todos.id);
 "#];
 
 pub fn now() -> String {
@@ -150,6 +173,28 @@ impl Db {
         self.get_column(id)
     }
 
+    /// Set `position` to each id's index in `ids`, in one transaction.
+    /// `extra` is an optional `SET` fragment bound to `?3` (e.g. moving posts to a column).
+    fn set_positions(&self, table: &str, ids: &[i64], extra: Option<(&str, i64)>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let set = extra.map(|(f, _)| format!(", {f} = ?3")).unwrap_or_default();
+            let mut stmt = tx.prepare(&format!("UPDATE {table} SET position = ?1{set} WHERE id = ?2"))?;
+            for (i, id) in ids.iter().enumerate() {
+                match extra {
+                    Some((_, v)) => stmt.execute(params![i as i64, id, v])?,
+                    None => stmt.execute(params![i as i64, id])?,
+                };
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn order_columns(&self, ids: &[i64]) -> Result<()> {
+        self.set_positions("columns", ids, None)
+    }
+
     pub fn delete_column(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM columns WHERE id = ?1", params![id])? > 0)
     }
@@ -161,17 +206,17 @@ impl Db {
             id: r.get(0)?,
             column_id: r.get(1)?,
             body: r.get(2)?,
-            created_at: r.get(3)?,
-            updated_at: r.get(4)?,
+            position: r.get(3)?,
+            created_at: r.get(4)?,
+            updated_at: r.get(5)?,
         })
     }
 
-    /// Posts for a column, newest first.
+    /// Posts for a column, in manual order (new posts go on top).
     pub fn list_posts(&self, column_id: i64) -> Result<Vec<Post>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, column_id, body, created_at, updated_at FROM posts
-             WHERE column_id = ?1 ORDER BY created_at DESC, id DESC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "{POST_SELECT} WHERE column_id = ?1 ORDER BY position, created_at DESC, id DESC"
+        ))?;
         let rows = stmt.query_map(params![column_id], Self::post_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -180,7 +225,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, column_id, body, created_at, updated_at FROM posts WHERE id = ?1",
+                &format!("{POST_SELECT} WHERE id = ?1"),
                 params![id],
                 Self::post_row,
             )
@@ -190,7 +235,8 @@ impl Db {
     pub fn create_post(&self, column_id: i64, body: &str) -> Result<Post> {
         let ts = now();
         self.conn.execute(
-            "INSERT INTO posts (column_id, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            "INSERT INTO posts (column_id, body, position, created_at, updated_at)
+             VALUES (?1, ?2, (SELECT COALESCE(MIN(position), 0) - 1 FROM posts WHERE column_id = ?1), ?3, ?3)",
             params![column_id, body, ts],
         )?;
         Ok(self.get_post(self.conn.last_insert_rowid())?.expect("just inserted"))
@@ -204,6 +250,11 @@ impl Db {
         self.get_post(id)
     }
 
+    /// Put the posts `ids` into `column_id`, in that order (moving any that were elsewhere).
+    pub fn order_posts(&self, column_id: i64, ids: &[i64]) -> Result<()> {
+        self.set_positions("posts", ids, Some(("column_id", column_id)))
+    }
+
     pub fn delete_post(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM posts WHERE id = ?1", params![id])? > 0)
     }
@@ -214,15 +265,16 @@ impl Db {
         Ok(Note {
             id: r.get(0)?,
             body: r.get(1)?,
-            created_at: r.get(2)?,
-            updated_at: r.get(3)?,
+            position: r.get(2)?,
+            created_at: r.get(3)?,
+            updated_at: r.get(4)?,
         })
     }
 
     pub fn list_notes(&self) -> Result<Vec<Note>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, body, created_at, updated_at FROM notes ORDER BY created_at DESC, id DESC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{NOTE_SELECT} ORDER BY position, created_at DESC, id DESC"))?;
         let rows = stmt.query_map([], Self::note_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -231,7 +283,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, body, created_at, updated_at FROM notes WHERE id = ?1",
+                &format!("{NOTE_SELECT} WHERE id = ?1"),
                 params![id],
                 Self::note_row,
             )
@@ -241,7 +293,8 @@ impl Db {
     pub fn create_note(&self, body: &str) -> Result<Note> {
         let ts = now();
         self.conn.execute(
-            "INSERT INTO notes (body, created_at, updated_at) VALUES (?1, ?2, ?2)",
+            "INSERT INTO notes (body, position, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MIN(position), 0) - 1 FROM notes), ?2, ?2)",
             params![body, ts],
         )?;
         Ok(self.get_note(self.conn.last_insert_rowid())?.expect("just inserted"))
@@ -255,6 +308,10 @@ impl Db {
         self.get_note(id)
     }
 
+    pub fn order_notes(&self, ids: &[i64]) -> Result<()> {
+        self.set_positions("notes", ids, None)
+    }
+
     pub fn delete_note(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM notes WHERE id = ?1", params![id])? > 0)
     }
@@ -262,7 +319,7 @@ impl Db {
     // ---- todos ----
 
     const TODO_SELECT: &'static str = "SELECT id, title, urgent, important, deadline, status, reason,
-            created_at, updated_at, closed_at FROM todos";
+            created_at, updated_at, closed_at, position FROM todos";
 
     fn todo_row(r: &Row) -> rusqlite::Result<Todo> {
         let status: String = r.get(5)?;
@@ -277,19 +334,15 @@ impl Db {
             created_at: r.get(7)?,
             updated_at: r.get(8)?,
             closed_at: r.get(9)?,
+            position: r.get(10)?,
         })
     }
 
-    /// Open items first (soonest deadline first, undated last), then closed items, most recent first.
+    /// All items in manual order. Each list (quadrant, done, didn't do) is a filter of this.
     pub fn list_todos(&self) -> Result<Vec<Todo>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{} ORDER BY status != 'open',
-                CASE WHEN status = 'open' THEN deadline IS NULL END,
-                CASE WHEN status = 'open' THEN deadline END,
-                CASE WHEN status = 'open' THEN created_at END,
-                closed_at DESC, id DESC",
-            Self::TODO_SELECT
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{} ORDER BY position, id", Self::TODO_SELECT))?;
         let rows = stmt.query_map([], Self::todo_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -305,21 +358,28 @@ impl Db {
     pub fn create_todo(&self, n: &NewTodo) -> Result<Todo> {
         let ts = now();
         self.conn.execute(
-            "INSERT INTO todos (title, urgent, important, deadline, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO todos (title, urgent, important, deadline, position, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), -1) + 1 FROM todos), ?5, ?5)",
             params![n.title, n.urgent, n.important, n.deadline, ts],
         )?;
         Ok(self.get_todo(self.conn.last_insert_rowid())?.expect("just inserted"))
     }
 
     /// `u` must already be validated. An empty `deadline` or `reason` clears it.
-    /// Closing an item stamps `closed_at`; reopening clears `closed_at` and `reason`.
+    /// Closing an item stamps `closed_at` and puts it at the top of its closed list;
+    /// reopening clears `closed_at` and `reason`. Reopened or re-quadranted items go to the end.
     pub fn update_todo(&self, id: i64, u: &UpdateTodo) -> Result<Option<Todo>> {
         let Some(current) = self.get_todo(id)? else { return Ok(None) };
         let ts = now();
         let blank_to_null = |s: &str| (!s.is_empty()).then(|| s.to_string());
         if let Some(t) = &u.title {
             self.conn.execute("UPDATE todos SET title = ?1 WHERE id = ?2", params![t, id])?;
+        }
+        if u.urgent.is_some_and(|v| v != current.urgent) || u.important.is_some_and(|v| v != current.important) {
+            self.conn.execute(
+                "UPDATE todos SET position = (SELECT MAX(position) + 1 FROM todos) WHERE id = ?1",
+                params![id],
+            )?;
         }
         if let Some(v) = u.urgent {
             self.conn.execute("UPDATE todos SET urgent = ?1 WHERE id = ?2", params![v, id])?;
@@ -335,12 +395,14 @@ impl Db {
             if s != current.status {
                 if s == TodoStatus::Open {
                     self.conn.execute(
-                        "UPDATE todos SET status = 'open', closed_at = NULL, reason = NULL WHERE id = ?1",
+                        "UPDATE todos SET status = 'open', closed_at = NULL, reason = NULL,
+                            position = (SELECT MAX(position) + 1 FROM todos) WHERE id = ?1",
                         params![id],
                     )?;
                 } else {
                     self.conn.execute(
-                        "UPDATE todos SET status = ?1, closed_at = ?2 WHERE id = ?3",
+                        "UPDATE todos SET status = ?1, closed_at = ?2,
+                            position = (SELECT MIN(position) - 1 FROM todos) WHERE id = ?3",
                         params![s.as_str(), ts, id],
                     )?;
                 }
@@ -352,6 +414,10 @@ impl Db {
         }
         self.conn.execute("UPDATE todos SET updated_at = ?1 WHERE id = ?2", params![ts, id])?;
         self.get_todo(id)
+    }
+
+    pub fn order_todos(&self, ids: &[i64]) -> Result<()> {
+        self.set_positions("todos", ids, None)
     }
 
     pub fn delete_todo(&self, id: i64) -> Result<bool> {
@@ -408,5 +474,39 @@ impl Db {
 
     pub fn delete_all_sessions(&self) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM sessions", [])?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Existing rows get positions that keep the order they had before manual ordering existed.
+    #[test]
+    fn position_migration_keeps_old_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..3] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 3;
+             INSERT INTO notes (body, created_at, updated_at) VALUES
+                ('old', '2026-01-01T00:00:00Z', 'x'), ('new', '2026-02-01T00:00:00Z', 'x');
+             INSERT INTO columns (title, position, created_at) VALUES ('T', 0, 'x');
+             INSERT INTO posts (column_id, body, created_at, updated_at) VALUES
+                (1, 'old', '2026-01-01T00:00:00Z', 'x'), (1, 'new', '2026-02-01T00:00:00Z', 'x');
+             INSERT INTO todos (title, deadline, status, closed_at, created_at, updated_at) VALUES
+                ('undated', NULL, 'open', NULL, 'a', 'a'),
+                ('closed', NULL, 'done', 'z', 'b', 'b'),
+                ('soon', '2026-01-01', 'open', NULL, 'c', 'c');",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let notes: Vec<_> = db.list_notes().unwrap().into_iter().map(|n| n.body).collect();
+        assert_eq!(notes, ["new", "old"]);
+        let posts: Vec<_> = db.list_posts(1).unwrap().into_iter().map(|p| p.body).collect();
+        assert_eq!(posts, ["new", "old"]);
+        let todos: Vec<_> = db.list_todos().unwrap().into_iter().map(|t| t.title).collect();
+        assert_eq!(todos, ["soon", "undated", "closed"]);
     }
 }
