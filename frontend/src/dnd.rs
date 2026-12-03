@@ -5,12 +5,16 @@
 //! - a list's element carries `data-list="<List::key>"`;
 //! - its items sit directly inside the first descendant marked `data-items` (or inside the list
 //!   element itself, if that element is marked `data-items`), each with `data-item="<id>"`;
-//! - a drag handle calls [`start`] from `on:pointerdown`.
+//! - the region you can grab (the whole item, or a column's header) carries
+//!   `data-drag="<List::key>"` and `data-drag-id="<id>"`.
+//!
+//! With a mouse, a drag starts once the pointer moves a few pixels, so clicks still work.
+//! With touch, it starts after a short press and hold, so swiping still scrolls.
 use std::{cell::RefCell, time::Duration};
 
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::{Element, HtmlElement, PointerEvent};
+use wasm_bindgen::{closure::Closure, JsCast};
+use web_sys::{AddEventListenerOptions, Element, HtmlElement, PointerEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TodoList {
@@ -103,7 +107,31 @@ struct Active {
 
 type DropHandler = Box<dyn Fn(Drop)>;
 
+/// A press on a draggable region that has not turned into a drag (yet).
+struct Pending {
+    list: List,
+    id: i64,
+    handle: Element,
+    x: f64,
+    y: f64,
+    touch: bool,
+    timer: Option<TimeoutHandle>,
+}
+
+/// Mouse movement (px) before a press becomes a drag.
+const MOUSE_SLOP: f64 = 5.0;
+/// Finger movement (px) that means "scrolling", cancelling a pending touch drag.
+const TOUCH_SLOP: f64 = 10.0;
+/// How long to hold a finger still before a touch drag starts.
+const HOLD: Duration = Duration::from_millis(300);
+
+/// Things inside an item that keep their own behaviour instead of starting a drag.
+const INTERACTIVE: &str = "button, input, textarea, select, a, label, [contenteditable], .menu";
+
 thread_local! {
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    /// Set when a drag ends, to swallow the click the browser fires after it.
+    static SUPPRESS_CLICK: RefCell<bool> = const { RefCell::new(false) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
     static ON_DROP: RefCell<Option<DropHandler>> = const { RefCell::new(None) };
 }
@@ -119,14 +147,56 @@ fn px(el: &HtmlElement, prop: &str, v: f64) {
 /// Install the window listeners. Call once; `on_drop` runs for every completed move.
 pub fn init(on_drop: impl Fn(Drop) + 'static) {
     ON_DROP.with(|d| *d.borrow_mut() = Some(Box::new(on_drop)));
+    let _ = window_event_listener(leptos::ev::pointerdown, |ev| pressed(&ev));
     let _ = window_event_listener(leptos::ev::pointermove, |ev| {
+        let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
         if ACTIVE.with(|a| a.borrow().is_some()) {
             ev.prevent_default();
-            moved(ev.client_x() as f64, ev.client_y() as f64);
+            moved(x, y);
+        } else {
+            pending_moved(x, y);
         }
     });
-    let _ = window_event_listener(leptos::ev::pointerup, |_| finish(true));
-    let _ = window_event_listener(leptos::ev::pointercancel, |_| finish(false));
+    let _ = window_event_listener(leptos::ev::pointerup, |_| {
+        clear_pending();
+        finish(true)
+    });
+    let _ = window_event_listener(leptos::ev::pointercancel, |_| {
+        clear_pending();
+        finish(false)
+    });
+    // Long-pressing an item on a phone must not open the context menu.
+    let _ = window_event_listener(leptos::ev::contextmenu, |ev| {
+        let busy = ACTIVE.with(|a| a.borrow().is_some()) || PENDING.with(|p| p.borrow().as_ref().is_some_and(|p| p.touch));
+        if busy {
+            ev.prevent_default();
+        }
+    });
+    let window = web_sys::window().unwrap();
+    // While dragging by touch, stop the page from scrolling under the finger. This needs a
+    // non-passive listener, which `window_event_listener` does not give.
+    let touchmove = Closure::<dyn Fn(web_sys::Event)>::new(|ev: web_sys::Event| {
+        if ACTIVE.with(|a| a.borrow().is_some()) {
+            ev.prevent_default();
+        }
+    });
+    let opts = AddEventListenerOptions::new();
+    opts.set_passive(false);
+    let _ = window.add_event_listener_with_callback_and_add_event_listener_options(
+        "touchmove",
+        touchmove.as_ref().unchecked_ref(),
+        &opts,
+    );
+    touchmove.forget();
+    // Swallow the click that follows a drag (e.g. on a column title, which opens its timeline).
+    let click = Closure::<dyn Fn(web_sys::Event)>::new(|ev: web_sys::Event| {
+        if SUPPRESS_CLICK.with(|s| s.replace(false)) {
+            ev.prevent_default();
+            ev.stop_propagation();
+        }
+    });
+    let _ = window.add_event_listener_with_callback_and_bool("click", click.as_ref().unchecked_ref(), true);
+    click.forget();
     let _ = window_event_listener(leptos::ev::keydown, |ev| {
         if ev.key() == "Escape" {
             finish(false);
@@ -136,23 +206,83 @@ pub fn init(on_drop: impl Fn(Drop) + 'static) {
     set_interval(autoscroll, Duration::from_millis(16));
 }
 
-/// Begin dragging the `[data-item]` element that contains the handle the event came from.
-pub fn start(ev: &PointerEvent, from: List, id: i64) {
-    if ev.button() != 0 || ACTIVE.with(|a| a.borrow().is_some()) {
+/// A press anywhere: remember it if it landed on a draggable region.
+fn pressed(ev: &PointerEvent) {
+    clear_pending();
+    if ev.button() != 0 || !ev.is_primary() || ACTIVE.with(|a| a.borrow().is_some()) {
         return;
     }
-    let Some(handle) = ev.current_target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+    let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+    if target.closest(INTERACTIVE).ok().flatten().is_some() {
+        return;
+    }
+    let Ok(Some(handle)) = target.closest("[data-drag]") else { return };
+    let list = handle.get_attribute("data-drag").and_then(|s| List::parse(&s));
+    let id = handle.get_attribute("data-drag-id").and_then(|s| s.parse().ok());
+    let (Some(list), Some(id)) = (list, id) else { return };
+    let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
+    let touch = ev.pointer_type() == "touch";
+    let timer = if touch {
+        set_timeout_with_handle(
+            || {
+                if let Some(p) = PENDING.with(|p| p.borrow_mut().take()) {
+                    start(&p.handle, p.list, p.id, p.x, p.y);
+                }
+            },
+            HOLD,
+        )
+        .ok()
+    } else {
+        None
+    };
+    PENDING.with(|p| *p.borrow_mut() = Some(Pending { list, id, handle, x, y, touch, timer }));
+}
+
+fn pending_moved(x: f64, y: f64) {
+    let Some(p) = PENDING.with(|p| p.borrow_mut().take()) else { return };
+    let dist = (x - p.x).hypot(y - p.y);
+    if p.touch {
+        if dist > TOUCH_SLOP {
+            // the finger is scrolling, not holding
+            if let Some(t) = p.timer {
+                t.clear();
+            }
+        } else {
+            PENDING.with(|s| *s.borrow_mut() = Some(p));
+        }
+    } else if dist > MOUSE_SLOP {
+        start(&p.handle, p.list, p.id, p.x, p.y);
+        moved(x, y);
+    } else {
+        PENDING.with(|s| *s.borrow_mut() = Some(p));
+    }
+}
+
+fn clear_pending() {
+    if let Some(Pending { timer: Some(t), .. }) = PENDING.with(|p| p.borrow_mut().take()) {
+        t.clear();
+    }
+}
+
+/// Begin dragging the `[data-item]` element that contains `handle`, grabbed at (`x`, `y`).
+fn start(handle: &Element, from: List, id: i64, x: f64, y: f64) {
+    if ACTIVE.with(|a| a.borrow().is_some()) {
+        return;
+    }
     let Ok(Some(source)) = handle.closest("[data-item]") else { return };
-    ev.prevent_default();
     let doc = document();
     let body = doc.body().unwrap();
-    let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
+    // a mouse press may have begun selecting text
+    if let Ok(Some(sel)) = web_sys::window().unwrap().get_selection() {
+        let _ = sel.remove_all_ranges();
+    }
     let rect = source.get_bounding_client_rect();
 
     let ghost: HtmlElement = source.clone_node_with_deep(true).unwrap().unchecked_into();
     let _ = ghost.class_list().add_1("drag-ghost");
     let _ = ghost.remove_attribute("data-item");
     let _ = ghost.remove_attribute("data-list");
+    let _ = ghost.remove_attribute("data-drag");
     px(&ghost, "width", rect.width());
     px(&ghost, "left", rect.left());
     px(&ghost, "top", rect.top());
@@ -300,6 +430,9 @@ fn retarget(a: &mut Active) {
 
 fn finish(commit: bool) {
     let Some(a) = ACTIVE.with(|a| a.borrow_mut().take()) else { return };
+    SUPPRESS_CLICK.with(|s| *s.borrow_mut() = true);
+    // if no click follows (e.g. released over another element), forget about it
+    set_timeout(|| SUPPRESS_CLICK.with(|s| *s.borrow_mut() = false), Duration::from_millis(0));
     a.ghost.remove();
     a.line.remove();
     let _ = a.source.class_list().remove_1("drag-src");

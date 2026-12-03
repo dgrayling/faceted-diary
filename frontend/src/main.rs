@@ -330,14 +330,10 @@ fn Composer(
     }
 }
 
-/// Drag handle for a list item (see `dnd`).
+/// A visual hint that an item can be dragged. The whole item is the drag area (see `dnd`).
 #[component]
-fn Grip(list: List, id: i64) -> impl IntoView {
-    view! {
-        <span class="grip" title="Drag to move" aria-hidden="true" on:pointerdown=move |ev| dnd::start(&ev, list, id)>
-            "⠿"
-        </span>
-    }
+fn Grip() -> impl IntoView {
+    view! { <span class="grip" aria-hidden="true">"⠿"</span> }
 }
 
 /// Move the item at `from` so it sits at `to` among the others.
@@ -469,9 +465,14 @@ fn Entry(
     let body_for_cancel = body.clone();
 
     view! {
-        <article class="entry" data-item=drag.map(|(_, id)| id.to_string())>
+        <article
+            class="entry"
+            data-item=drag.map(|(_, id)| id.to_string())
+            data-drag=drag.map(|(list, _)| list.key())
+            data-drag-id=drag.map(|(_, id)| id.to_string())
+        >
             <div class="entry-head">
-                {drag.map(|(list, id)| view! { <Grip list=list id=id /> })}
+                {drag.map(|_| view! { <Grip /> })}
                 <time>{date_label}</time>
                 {edited.then(|| view! { <span class="edited">"edited"</span> })}
                 <div class="entry-actions">
@@ -621,8 +622,8 @@ fn TopicColumn(id: i64) -> impl IntoView {
 
     view! {
         <section class="column topic" class:archived=archived data-item=id data-list=List::Posts(id).key()>
-            <div class="column-head">
-                <Grip list=List::Columns id=id />
+            <div class="column-head" data-drag=List::Columns.key() data-drag-id=id>
+                <Grip />
                 <h2 class="clickable" title="Open timeline" on:click=move |_| store.view.set(View::Timeline(id))>
                     {title}
                 </h2>
@@ -1194,9 +1195,9 @@ fn TodoCard(todo: Todo) -> impl IntoView {
     let list = List::Todos(todo_list(&todo));
 
     view! {
-        <article class="todo" class:closed=!is_open class:done=status == TodoStatus::Done data-item=id>
+        <article class="todo" class:closed=!is_open class:done=status == TodoStatus::Done data-item=id data-drag=list.key() data-drag-id=id>
             <div class="todo-row">
-                <Grip list=list id=id />
+                <Grip />
                 {if is_open {
                     view! {
                         <button class="check" title="Mark done" on:click=move |_| set_status(TodoStatus::Done)></button>

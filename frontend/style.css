@@ -286,14 +286,19 @@ input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent
 .quick-add button { flex: none; padding: 4px 12px; }
 
 /* ---- drag and drop ---- */
-.grip {
-  flex: none; cursor: grab; color: var(--muted); opacity: 0.35;
-  font-size: 15px; line-height: 1; padding: 2px 3px; margin-left: -4px; border-radius: 4px;
-  touch-action: none; user-select: none; -webkit-user-select: none; transition: opacity 0.15s;
+[data-drag] { cursor: grab; }
+[data-drag] :is(button, input, textarea, a) { cursor: pointer; }
+[data-drag] :is(input, textarea) { cursor: text; }
+/* phones: a long press drags, so it must not select text or open the callout */
+@media (hover: none) {
+  [data-drag] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 }
-.grip:hover { opacity: 1; background: var(--line); }
+.grip {
+  flex: none; color: var(--muted); opacity: 0.35;
+  font-size: 15px; line-height: 1; padding: 2px 3px; margin-left: -4px;
+  user-select: none; -webkit-user-select: none; transition: opacity 0.15s;
+}
 .entry:hover .grip, .todo:hover .grip, .column-head:hover .grip { opacity: 0.8; }
-@media (hover: none) { .grip { opacity: 0.6; font-size: 18px; padding: 4px 6px; } }
 .todo-row .grip { margin-top: 1px; }
 .column-head .grip { align-self: center; }
 
