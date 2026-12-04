@@ -111,6 +111,8 @@ fn autofocus_input() -> NodeRef<leptos::html::Input> {
 
 fn main() {
     console_error_panic_hook::set_once();
+    // The commit this build came from (see build.rs).
+    web_sys::console::log_1(&env!("BUILD_INFO").into());
     mount_to_body(App);
 }
 
